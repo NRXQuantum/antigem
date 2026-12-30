@@ -174,4 +174,4 @@ jobs:
             sleep "$attempt"
           done
           echo "::error::Could not publish published.json for ${RELEASE_TAG}"
-          exit 1
+          exit 1 
