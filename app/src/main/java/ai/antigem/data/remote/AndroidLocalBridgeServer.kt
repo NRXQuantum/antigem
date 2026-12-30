@@ -6,6 +6,7 @@ import android.view.KeyEvent
 import ai.antigem.data.local.LocalTerminalBridge
 import ai.antigem.ui.browser.BrowserSessionManager
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -13,10 +14,16 @@ import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetAddress
+import java.net.HttpURLConnection
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.URL
 import java.net.URLDecoder
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.FutureTask
+import java.util.concurrent.Semaphore
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Embedded Local Bridge Server providing JSON-RPC 2.0 MCP and REST APIs
@@ -24,6 +31,8 @@ import java.util.concurrent.Executors
  * and Live Terminal Control (Commands, Keystrokes, Output inspection).
  */
 class AndroidLocalBridgeServer private constructor() {
+
+    data class NetworkMcpStatus(val enabled: Boolean, val port: Int? = null, val error: String? = null)
 
     enum class McpEndpoint(val serverName: String) {
         BROWSER("browser_mcp"),
@@ -57,26 +66,40 @@ class AndroidLocalBridgeServer private constructor() {
         private const val MAX_HEADER_BYTES = 64 * 1024
         /** Uploads arrive as base64 in JSON: allow large bodies, but not unbounded ones. */
         private const val MAX_BODY_BYTES = 512L * 1024 * 1024
+        private const val MAX_NETWORK_MCP_BODY_BYTES = 16L * 1024 * 1024
+        private const val NETWORK_CLIENT_READ_TIMEOUT_MS = 30_000
         /** Differs from the old com.termux build's port so both apps can run together. */
         val DEFAULT_PORT = ai.antigem.BuildConfig.BROWSER_MCP_PORT
+        private val NETWORK_MCP_PORT = DEFAULT_PORT + 1
         val EXTENSION_HOST_PORT = DEFAULT_PORT + 100
         val instance: AndroidLocalBridgeServer by lazy { AndroidLocalBridgeServer() }
     }
 
     private var serverSocket: ServerSocket? = null
-    private var isRunning = false
+    private var networkServerSocket: ServerSocket? = null
+    private var networkAcceptJob: Job? = null
+    @Volatile private var networkGeneration = 0L
+    @Volatile private var isRunning = false
     private val serverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     // one thread per open request: Flow calls wait up to ~50 s each, so a fixed pool would make parallel calls queue
     private val clientThreadPool = Executors.newCachedThreadPool()
+    private val networkClientSlots = Semaphore(2)
+    private class NetworkClientTask(val task: FutureTask<Unit>, val released: AtomicBoolean)
+    private val networkClientTasks = ConcurrentHashMap<Socket, NetworkClientTask>()
     /** Times of the wrong-key requests in the last minute (see the key check in handleClient). */
     private val authFailures = ArrayDeque<Long>()
     private val AUTH_FAILURES_PER_MINUTE = 20
     private var appContext: Context? = null
+    private val _networkMcpStatus = kotlinx.coroutines.flow.MutableStateFlow(NetworkMcpStatus(false))
+    val networkMcpStatus = _networkMcpStatus.asStateFlow()
     var boundPort: Int = DEFAULT_PORT
         private set
 
     fun start(context: Context, port: Int = DEFAULT_PORT) {
-        if (isRunning) return
+        if (isRunning) {
+            if (McpNetworkAccess.isEnabled(context)) startNetworkMcpListener(context.applicationContext)
+            return
+        }
         appContext = context.applicationContext
         LocalServerAuth.key(context) // created now, so the first request does not wait for it
         BrowserSessionManager.instance.init(context)
@@ -104,6 +127,7 @@ class AndroidLocalBridgeServer private constructor() {
                 ai.antigem.data.security.LocalPorts.add(boundPort)
                 isRunning = true
                 Log.i(TAG, "Bridge MCP / REST Server running on http://127.0.0.1:$boundPort")
+                if (McpNetworkAccess.isEnabled(context)) startNetworkMcpListener(context)
                 // a server (Remote mode) reaches this MCP server through an SSH reverse tunnel: point it at the bound port
                 ai.antigem.data.remote.RemoteServerManager.resyncTunnels()
                 // rish reads the port from a file: rewrite it when it isn't the default one
@@ -125,11 +149,113 @@ class AndroidLocalBridgeServer private constructor() {
 
     fun stop() {
         isRunning = false
+        stopNetworkMcpListener()
         try {
             serverSocket?.close()
         } catch (_: Exception) {}
         serverSocket = null
         Log.i(TAG, "Bridge Server stopped")
+    }
+
+    /** Enables or disables the opt-in LAN listener. Every request still needs the phone tools key. */
+    fun setNetworkMcpEnabled(context: Context, enabled: Boolean) {
+        val app = context.applicationContext
+        if (!enabled) {
+            stopNetworkMcpListener()
+            return
+        }
+        appContext = app
+        if (!isRunning) start(app)
+        startNetworkMcpListener(app)
+    }
+
+    @Synchronized
+    private fun startNetworkMcpListener(context: Context) {
+        if (networkServerSocket != null || networkAcceptJob?.isActive == true) return
+        val generation = networkGeneration
+        _networkMcpStatus.value = NetworkMcpStatus(enabled = true)
+        networkAcceptJob = serverScope.launch {
+            var socket: ServerSocket? = null
+            try {
+                val bindAddr = InetAddress.getByName("0.0.0.0")
+                var port = NETWORK_MCP_PORT
+                for (attempt in 0..5) {
+                    try {
+                        socket = ServerSocket(port, 50, bindAddr)
+                        break
+                    } catch (_: Exception) {
+                        port++
+                    }
+                }
+                val listener = socket ?: throw java.io.IOException("No available port for network MCP")
+                synchronized(this@AndroidLocalBridgeServer) {
+                    if (generation != networkGeneration || !McpNetworkAccess.isEnabled(context)) {
+                        listener.close()
+                        if (generation == networkGeneration) _networkMcpStatus.value = NetworkMcpStatus(false)
+                        return@launch
+                    }
+                    networkServerSocket = listener
+                    ai.antigem.data.security.LocalPorts.add(listener.localPort)
+                    _networkMcpStatus.value = NetworkMcpStatus(enabled = true, port = listener.localPort)
+                }
+                Log.i(TAG, "Network MCP listening on 0.0.0.0:${listener.localPort}")
+                while (!listener.isClosed && generation == networkGeneration) {
+                    val client = listener.accept()
+                    client.soTimeout = NETWORK_CLIENT_READ_TIMEOUT_MS
+                    if (!networkClientSlots.tryAcquire()) {
+                        client.use { sendResponse(it.getOutputStream(), 503, "application/json", "{\"error\": \"Busy\"}") }
+                        continue
+                    }
+                    val released = AtomicBoolean(false)
+                    val task = FutureTask<Unit> {
+                        try {
+                            if (generation == networkGeneration && McpNetworkAccess.isEnabled(context)) {
+                                handleClient(client, mcpOnly = true)
+                            }
+                        } finally {
+                            runCatching { client.close() }
+                            networkClientTasks.remove(client)
+                            if (released.compareAndSet(false, true)) networkClientSlots.release()
+                        }
+                    }
+                    networkClientTasks[client] = NetworkClientTask(task, released)
+                    clientThreadPool.execute(task)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (e: Exception) {
+                if (generation == networkGeneration && McpNetworkAccess.isEnabled(context)) {
+                    Log.e(TAG, "Network MCP listener failed", e)
+                    _networkMcpStatus.value = NetworkMcpStatus(enabled = true, error = e.message ?: e.javaClass.simpleName)
+                }
+            } finally {
+                synchronized(this@AndroidLocalBridgeServer) {
+                    if (networkServerSocket === socket) networkServerSocket = null
+                    if (generation == networkGeneration && !McpNetworkAccess.isEnabled(context)) {
+                        _networkMcpStatus.value = NetworkMcpStatus(false)
+                    }
+                }
+            }
+        }
+    }
+
+    @Synchronized
+    private fun stopNetworkMcpListener() {
+        networkGeneration++
+        networkAcceptJob?.cancel()
+        networkAcceptJob = null
+        try {
+            networkServerSocket?.close()
+        } catch (_: Exception) {}
+        networkServerSocket = null
+        networkClientTasks.entries.toList().forEach { (socket, client) ->
+            client.task.cancel(true)
+            runCatching { socket.close() }
+            if (client.released.compareAndSet(false, true)) networkClientSlots.release()
+        }
+        networkClientTasks.clear()
+        _networkMcpStatus.value = NetworkMcpStatus(false)
+        Log.i(TAG, "Network MCP stopped")
     }
 
     /** One HTTP/1.1 request; [body] is the raw body bytes decoded as UTF-8, [bytes] the raw body itself. */
@@ -149,7 +275,7 @@ class AndroidLocalBridgeServer private constructor() {
      * Content-Length bytes (or a chunked body). Content-Length counts bytes, so the body must never be read as
      * characters: a prompt with any non-ASCII character would otherwise wait for bytes that never come.
      */
-    private fun readRequest(input: InputStream): HttpRequest? {
+    private fun readRequest(input: InputStream, maxBodyBytes: Long): HttpRequest? {
         val head = ByteArrayOutputStream()
         while (true) {
             val b = input.read()
@@ -174,10 +300,10 @@ class AndroidLocalBridgeServer private constructor() {
             if (colon > 0) headers[line.substring(0, colon).trim().lowercase()] = line.substring(colon + 1).trim()
         }
         val bodyBytes = when {
-            headers["transfer-encoding"]?.contains("chunked", ignoreCase = true) == true -> readChunked(input)
+            headers["transfer-encoding"]?.contains("chunked", ignoreCase = true) == true -> readChunked(input, maxBodyBytes)
             else -> {
                 val length = headers["content-length"]?.toLongOrNull() ?: 0L
-                if (length > MAX_BODY_BYTES) throw java.io.IOException("request body too large ($length bytes)")
+                if (length > maxBodyBytes) throw java.io.IOException("request body too large ($length bytes)")
                 readExactly(input, length.toInt())
             }
         }
@@ -206,7 +332,7 @@ class AndroidLocalBridgeServer private constructor() {
         return line.toString(Charsets.US_ASCII.name())
     }
 
-    private fun readChunked(input: InputStream): ByteArray {
+    private fun readChunked(input: InputStream, maxBodyBytes: Long): ByteArray {
         val body = ByteArrayOutputStream()
         while (true) {
             val size = readAsciiLine(input).substringBefore(';').trim().toLongOrNull(16)
@@ -216,14 +342,14 @@ class AndroidLocalBridgeServer private constructor() {
                 while (readAsciiLine(input).isNotEmpty()) Unit
                 break
             }
-            if (body.size() + size > MAX_BODY_BYTES) throw java.io.IOException("request body too large")
+            if (body.size() + size > maxBodyBytes) throw java.io.IOException("request body too large")
             body.write(readExactly(input, size.toInt()))
             readAsciiLine(input) // CRLF after the chunk
         }
         return body.toByteArray()
     }
 
-    private fun handleClient(socket: Socket) {
+    private fun handleClient(socket: Socket, mcpOnly: Boolean = false) {
         var request: HttpRequest? = null
         var output: TrackingOutputStream? = null
         try {
@@ -231,7 +357,7 @@ class AndroidLocalBridgeServer private constructor() {
             val input = java.io.BufferedInputStream(socket.getInputStream(), 64 * 1024)
             val out = TrackingOutputStream(java.io.BufferedOutputStream(socket.getOutputStream(), 64 * 1024))
             output = out
-            val req = readRequest(input) ?: return
+            val req = readRequest(input, if (mcpOnly) MAX_NETWORK_MCP_BODY_BYTES else MAX_BODY_BYTES) ?: return
             request = req
 
             val method = req.method
@@ -251,8 +377,7 @@ class AndroidLocalBridgeServer private constructor() {
             val ctx = appContext
             if (ctx == null || !LocalServerAuth.matches(ctx, headers["x-device-id"])) {
                 Log.w(TAG, "Blocked unauthorized request to $path (missing or invalid X-Device-Id header)")
-                // every caller is 127.0.0.1, so the limit is for all of them together: after many wrong keys in a
-                // minute each further one waits, which makes guessing the key slow (right keys are never delayed)
+                // Requests across both listeners share the limit; repeated bad keys are delayed, valid keys are not.
                 val now = System.currentTimeMillis()
                 val recent = synchronized(authFailures) {
                     authFailures.addLast(now)
@@ -264,9 +389,15 @@ class AndroidLocalBridgeServer private constructor() {
                 return
             }
 
+            if (mcpOnly && !NetworkMcpRoutes.allows(path)) {
+                sendResponse(out, 404, "application/json", "{\"error\": \"Not Found\"}")
+                return
+            }
+
             // Route request
             runBlocking {
                 when {
+                    path == "/mcp" -> handleExtensionMcp(method, rawPath, body, out, ctx)
                     path == "/browser" -> handleMcpHttp(McpEndpoint.BROWSER, method, body, out)
                     path == "/terminal" -> handleMcpHttp(McpEndpoint.TERMINAL, method, body, out)
                     path == "/extension_developer" -> handleMcpHttp(McpEndpoint.EXTENSION_DEVELOPER, method, body, out)
@@ -283,6 +414,7 @@ class AndroidLocalBridgeServer private constructor() {
                         val (code, text) = ai.antigem.data.teams.mcp.TeamMcp.handleHttp(path, method, body)
                         sendResponse(out, code, "application/json", text)
                     }
+
                     path == "/network" -> {
                         val (code, type, text) = ai.antigem.data.netcap.NetcapManager.proxyMcp(ctx, method, body)
                         if (code == 202 && text.isEmpty()) sendResponse(out, 202, "application/json", "")
@@ -319,7 +451,7 @@ class AndroidLocalBridgeServer private constructor() {
             if (out != null && req != null && !out.used) {
                 runCatching {
                     val path = req.rawPath.substringBefore("?")
-                    if (path == "/browser" || path == "/terminal" || path == "/google_flow" || path == "/extension_developer" || path == "/android" || path == "/notes" || path == "/jarvis" || path == "/theme" || path == "/mini_app_developer" || path == "/network" || path == "/team" || path.startsWith("/team/")) {
+                    if (path == "/browser" || path == "/terminal" || path == "/google_flow" || path == "/extension_developer" || path == "/android" || path == "/notes" || path == "/jarvis" || path == "/theme" || path == "/mini_app_developer" || path == "/network" || path == "/team" || path.startsWith("/team/") || path == "/mcp") {
                         val id = runCatching { JSONObject(req.body).opt("id") }.getOrNull()
                         sendResponse(out, 200, "application/json", jsonRpcError(id, -32603, "Internal error: ${t.message ?: t.javaClass.simpleName}").toString())
                     } else {
@@ -334,6 +466,46 @@ class AndroidLocalBridgeServer private constructor() {
             try {
                 socket.close()
             } catch (_: Exception) {}
+        }
+    }
+
+    private fun handleExtensionMcp(method: String, rawPath: String, body: String, out: OutputStream, context: Context) {
+        if (method != "POST") {
+            sendResponse(out, 405, "application/json", "{\"error\":\"Use POST for MCP requests\"}", allow = "POST, OPTIONS")
+            return
+        }
+        val connection = URL("http://127.0.0.1:$EXTENSION_HOST_PORT$rawPath").openConnection() as HttpURLConnection
+        try {
+            connection.connectTimeout = 3_000
+            connection.readTimeout = 210_000
+            connection.instanceFollowRedirects = false
+            connection.requestMethod = "POST"
+            connection.doOutput = true
+            connection.setRequestProperty("Content-Type", "application/json")
+            connection.setRequestProperty("X-Device-Id", LocalServerAuth.key(context))
+            connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+            val status = connection.responseCode
+            val responseStream = if (status in 200..299) connection.inputStream else connection.errorStream
+            val response = responseStream?.use { input ->
+                val bytes = ByteArrayOutputStream()
+                val buffer = ByteArray(8 * 1024)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    if (bytes.size() + read > MAX_NETWORK_MCP_BODY_BYTES) {
+                        throw java.io.IOException("MCP response too large")
+                    }
+                    bytes.write(buffer, 0, read)
+                }
+                bytes.toString(Charsets.UTF_8.name())
+            }.orEmpty()
+            val sessionId = connection.getHeaderField("Mcp-Session-Id")
+            sendResponse(
+                out, status, connection.contentType ?: "application/json", response,
+                extraHeaders = sessionId?.let { mapOf("Mcp-Session-Id" to it) }.orEmpty()
+            )
+        } finally {
+            connection.disconnect()
         }
     }
 
@@ -443,6 +615,7 @@ class AndroidLocalBridgeServer private constructor() {
             404 -> "Not Found"
             405 -> "Method Not Allowed"
             500 -> "Internal Server Error"
+            503 -> "Service Unavailable"
             else -> "OK"
         }
         val header = "HTTP/1.1 $statusCode $statusText\r\n" +

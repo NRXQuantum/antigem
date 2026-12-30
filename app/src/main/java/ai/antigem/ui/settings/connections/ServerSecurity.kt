@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ContentCopy
@@ -33,6 +34,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.Switch
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.mutableStateOf
@@ -41,6 +43,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -57,12 +60,120 @@ internal fun ServerDraft.Security() {
     val coroutineScope = rememberCoroutineScope()
     val subtle = MaterialTheme.colorScheme.onSurfaceVariant
     var reveal by remember(LocalSettingsPresented.current) { mutableStateOf(false) }
+    var networkMcpEnabled by remember(context) {
+        mutableStateOf(ai.antigem.data.remote.McpNetworkAccess.isEnabled(context))
+    }
+    var confirmNetworkMcp by remember { mutableStateOf(false) }
+    var networkMcpError by remember { mutableStateOf<String?>(null) }
+    val networkMcpStatus by ai.antigem.data.remote.AndroidLocalBridgeServer.instance.networkMcpStatus.collectAsState()
     val mask = if (reveal) VisualTransformation.None else PasswordVisualTransformation()
     ConnectionCard {
         TextButton(onClick = { reveal = !reveal }, modifier = Modifier.searchableSetting(SettingsSection.SERVER_SECURITY, L.settings.connections.secrets)) {
             Text(L.settings.connections.secrets)
             Text(if (reveal) L.common.hide else L.common.show, Modifier.padding(start = 8.dp))
         }
+    }
+    Card(
+        Modifier.searchableSetting(
+            SettingsSection.SERVER_SECURITY,
+            L.settings.serversSettings.networkMcp,
+            hint = L.settings.serversSettings.networkMcpHint,
+            keywords = "http network external remote mcp tools"
+        ).fillMaxWidth(),
+        RoundedCornerShape(16.dp),
+        CardDefaults.cardColors(containerColor = settingsCardColor()),
+        border = null
+    ) {
+        Column(Modifier.padding(16.dp)) {
+            Row(
+                Modifier.fillMaxWidth().toggleable(
+                    value = networkMcpEnabled,
+                    role = Role.Switch,
+                    onValueChange = { enabled ->
+                        if (enabled) {
+                            confirmNetworkMcp = true
+                        } else {
+                            try {
+                                ai.antigem.data.remote.McpNetworkAccess.setEnabled(context, false)
+                                networkMcpEnabled = false
+                                networkMcpError = null
+                            } catch (e: Exception) {
+                                networkMcpError = e.message ?: L.settings.serversSettings.networkMcpSaveFailed
+                            }
+                        }
+                    }
+                ),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                    Text(
+                        L.settings.serversSettings.networkMcp,
+                        fontSize = 16.sp,
+                        lineHeight = 21.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(L.settings.serversSettings.networkMcpHint, fontSize = 13.sp, color = subtle)
+                }
+                Switch(checked = networkMcpEnabled, onCheckedChange = null)
+            }
+            if (networkMcpEnabled) {
+                Spacer(Modifier.height(8.dp))
+                val port = networkMcpStatus.port
+                val addresses = remember(port) { ai.antigem.data.remote.McpNetworkAccess.ipv4Addresses() }
+                Text(
+                    when {
+                        networkMcpStatus.error != null -> networkMcpStatus.error?.let {
+                            L.settings.serversSettings.networkMcpListenFailed(it)
+                        }.orEmpty()
+                        port != null -> L.settings.serversSettings.networkMcpListening(port)
+                        else -> L.settings.serversSettings.networkMcpStarting
+                    },
+                    fontSize = 13.sp,
+                    color = if (networkMcpStatus.error != null) MaterialTheme.colorScheme.error else subtle
+                )
+                Text(
+                    if (addresses.isEmpty()) L.settings.serversSettings.networkMcpNoAddress
+                    else L.settings.serversSettings.networkMcpAddresses(addresses.joinToString()),
+                    fontSize = 13.sp,
+                    color = subtle
+                )
+                Text(L.settings.serversSettings.networkMcpPaths, fontSize = 13.sp, color = subtle)
+                Text(L.settings.serversSettings.networkMcpKey, fontSize = 13.sp, color = subtle)
+                Text(L.settings.serversSettings.networkMcpHttpWarning, fontSize = 13.sp, color = subtle)
+            }
+            networkMcpError?.let {
+                Spacer(Modifier.height(6.dp))
+                Text(it, fontSize = 13.sp, color = MaterialTheme.colorScheme.error)
+            }
+        }
+    }
+    if (confirmNetworkMcp && LocalSettingsPresented.current) {
+        AlertDialog(
+            onDismissRequest = { confirmNetworkMcp = false },
+            title = { Text(L.settings.serversSettings.networkMcp, fontWeight = FontWeight.Bold, fontSize = 17.sp) },
+            text = { Text(L.settings.serversSettings.networkMcpEnableWarning, fontSize = 13.5.sp) },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        confirmNetworkMcp = false
+                        try {
+                            ai.antigem.data.remote.McpNetworkAccess.setEnabled(context, true)
+                            networkMcpEnabled = true
+                            networkMcpError = null
+                        } catch (e: Exception) {
+                            networkMcpError = e.message ?: L.settings.serversSettings.networkMcpSaveFailed
+                        }
+                    },
+                    shape = RoundedCornerShape(8.dp)
+                ) { Text(L.common.start, fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmNetworkMcp = false }) { Text(L.common.cancel) }
+            },
+            shape = RoundedCornerShape(16.dp),
+            containerColor = MaterialTheme.colorScheme.surface
+        )
     }
     if (confirmNewPhoneKey && LocalSettingsPresented.current) {
         AlertDialog(

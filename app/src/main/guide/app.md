@@ -262,6 +262,13 @@ Type / at the start of a message. For help with the app, tap /antigem at the top
 If a tool is missing, check the active agent's MCP page, whether the server is enabled and connected, and any required Android permission. Refresh tools or start a fresh chat after setup if needed. A browser tool controls the supported browser. Android Automation controls the phone through separate permissions.
 Settings → Extensions → Agent tools groups shortcuts by enabled agent. Use it to compare MCP servers, skills and supported plugins across agents. Configuring one agent does not automatically configure the rest.
 
+## Let another device use this phone's MCP tools
+On this phone, open **Settings → Servers → Security** and turn on **Network MCP access**. Read and confirm the warning before enabling it. The listener stays off by default and can be turned off from the same switch.
+
+On the other device, configure an HTTP MCP server at `http://<phone-IP>:<port>/<path>` using the listening port shown in AntiGem. Choose an MCP path such as `/android`, `/browser`, `/terminal`, `/notes` or `/network`. Enabled browser extensions use `/mcp?extension=<extension-id>`. Add the `X-Device-Id` header with this phone's **Phone tools key** from the same Security page. Requests without the key are refused; changing the key revokes access for clients using the old value.
+
+This is unencrypted HTTP. Use a trusted Wi-Fi network or VPN, keep the key private, and turn **Network MCP access** off when finished. The network listener exposes MCP endpoints only; it does not expose the phone's REST, health or device-exec routes.
+
 ## Stop an Antigravity MCP server
 Open **Settings → Agents → Antigravity → MCP Servers** and turn off the server. AntiGem keeps disabled global commands separately on the agent host so they can’t start another sign-in. Turn the server back on here to restore its command. **Test & Refresh** asks Antigravity to reload its servers.
 
