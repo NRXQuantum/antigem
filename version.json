@@ -45,8 +45,8 @@
   ],
   "is_critical": false,
   "beta": {
-    "version_code": 181,
-    "version_name": "3.0.0-beta.10",
+    "version_code": 182,
+    "version_name": "3.0.0-beta.11",
     "changelog": [
       "Type /btw followed by a question to ask about the current chat while the agent keeps working. Answers appear in a separate panel in supported Antigravity hub, Claude Code, OpenCode and Codex chats",
       "In Codex, /btw follow-ups stay in the same temporary side chat. Codex can use tools and change files with your current permissions. Review approval requests in the side panel",
